@@ -1,0 +1,317 @@
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+/// <summary>
+/// Meta Quest用のプレイヤー操作(CharacterController式)。
+/// 左スティック: 移動(頭の向き基準) / 右スティック: 旋回 / Aボタン: ジャンプ / 右トリガー: ブースト
+/// PC確認用: WASD/矢印=移動, Q/E=旋回, Space=ジャンプ, 左Ctrl=ブースト
+///
+/// 修正点(勝手に動く対策):
+///  - カプセルの半径を高さに合わせて自動で小さくする(床に食い込んで押し出されるのを防ぐ)
+///  - Animatorのルートモーションを強制OFF
+///  - CharacterControllerが無効なら自動で有効化してからMove
+///  - スティックはラジアルデッドゾーン(ドリフト対策)
+///  - debugLog をONにすると「入力0なのに動いた」原因をConsoleに出す
+/// </summary>
+[RequireComponent(typeof(CharacterController))]
+public class VRPlayerController : MonoBehaviour
+{
+    [Header("参照")]
+    [SerializeField] private OVRCameraRig cameraRig;
+    [SerializeField] private Animator animator; // 任意(未設定なら子から自動取得)
+
+    [Header("移動")]
+    [SerializeField] private float moveSpeed = 2.5f;
+    [SerializeField] private float sprintMultiplier = 1.6f; // 左スティック押し込みでダッシュ
+    [SerializeField] private float deadZone = 0.15f;
+
+    [Header("ブースト(右トリガー)")]
+    [SerializeField] private float boostMultiplier = 2.0f;
+    [SerializeField, Range(0.1f, 1f)] private float triggerThreshold = 0.5f;
+    [SerializeField] private float boostMax = 100f;
+    [SerializeField] private float boostDrainPerSecond = 25f;
+    [SerializeField] private float boostRegenPerSecond = 15f;
+    [SerializeField] private float regenDelay = 1.0f;
+    [SerializeField, Range(0f, 1f)] private float reEnableRatio = 0.2f;
+    [SerializeField] private bool drainOnlyWhileMoving = false;
+    [SerializeField] private GaugeController boostGaugeUI;
+    [SerializeField] private BoostGaugeDisplay gaugeDisplay;
+
+    [Header("旋回")]
+    [SerializeField] private bool snapTurn = true;
+    [SerializeField] private float snapAngle = 30f;
+    [SerializeField] private float smoothTurnSpeed = 90f;
+
+    [Header("ジャンプ・重力")]
+    [SerializeField] private float jumpHeight = 1.0f;
+    [SerializeField] private float gravity = -9.81f;
+
+    [Header("カプセルを頭に追従させる")]
+    [SerializeField] private float minHeight = 0.8f;
+    [SerializeField] private float maxHeight = 2.2f;
+    [SerializeField] private float capsuleRadius = 0.25f; // 大きいと床・壁に食い込んで押し出される
+
+    [Header("デバッグ")]
+    [SerializeField] private bool debugLog = false;
+
+    private CharacterController cc;
+    private Transform head;
+    private float verticalVelocity;
+    private bool snapped;
+    private Vector3 lastEndPos;
+    private bool posInitialized;
+
+    // ブースト状態
+    private float boostCurrent;
+    private float regenTimer;
+    private bool exhausted;
+    public bool IsBoosting { get; private set; }
+    public float BoostRatio => boostMax > 0f ? boostCurrent / boostMax : 0f;
+
+    private void Awake()
+    {
+        cc = GetComponent<CharacterController>();
+        if (animator == null) animator = GetComponentInChildren<Animator>();
+        if (animator != null) animator.applyRootMotion = false; // ルートモーションで勝手に動くのを防ぐ
+        if (cameraRig == null) cameraRig = GetComponentInChildren<OVRCameraRig>(true);
+
+        boostCurrent = boostMax;
+        if (boostGaugeUI == null && gaugeDisplay == null)
+            gaugeDisplay = FindFirstObjectByType<BoostGaugeDisplay>(FindObjectsInactive.Include);
+        if (boostGaugeUI == null && gaugeDisplay == null)
+            Debug.LogWarning("[VRPlayerController] ブーストのゲージが設定されていません(Boost Gauge UI か Gauge Display)。", this);
+        UpdateGauge();
+    }
+
+    private void OnEnable()
+    {
+        // PC版が同時に動くと入力や回転が競合するので止めておく
+        var pc = GetComponent<PlayerController>();
+        if (pc != null && pc.enabled) pc.enabled = false;
+
+        if (cc == null) cc = GetComponent<CharacterController>();
+        if (cc != null) cc.enabled = true;
+        posInitialized = false;
+    }
+
+    private bool TryGetHead()
+    {
+        if (head != null) return true;
+        if (cameraRig == null) cameraRig = GetComponentInChildren<OVRCameraRig>(true);
+        if (cameraRig != null && cameraRig.centerEyeAnchor != null)
+            head = cameraRig.centerEyeAnchor;
+        return head != null;
+    }
+
+    private void Update()
+    {
+        if (!TryGetHead()) return;
+
+        // 無効化されていたら復帰させる("inactive controller" エラー対策)
+        if (!cc.enabled) cc.enabled = true;
+
+        if (debugLog && posInitialized)
+        {
+            Vector3 ext = transform.position - lastEndPos;
+            if (ext.sqrMagnitude > 0.0001f)
+                Debug.Log($"[外部移動] {ext} ← Animatorのルートモーション/他スクリプトが原因", this);
+        }
+
+        HandleTurn();
+        FollowHeadWithCapsule();
+        HandleMove();
+
+        lastEndPos = transform.position;
+        posInitialized = true;
+    }
+
+    // ---------- 入力ヘルパー ----------
+    // ラジアルデッドゾーン: 閾値未満は0、超えた分は0〜1に再スケール(ドリフト対策)
+    private Vector2 ApplyDeadZone(Vector2 v)
+    {
+        float m = v.magnitude;
+        if (m < deadZone) return Vector2.zero;
+        return v.normalized * Mathf.Clamp01((m - deadZone) / (1f - deadZone));
+    }
+
+    // ---------- 旋回(右スティック) ----------
+    private void HandleTurn()
+    {
+        float x = OVRInput.Get(OVRInput.Axis2D.SecondaryThumbstick).x;
+        if (Mathf.Abs(x) < deadZone) x = PcTurnInput();
+
+        if (snapTurn)
+        {
+            if (!snapped && Mathf.Abs(x) > 0.7f)
+            {
+                transform.RotateAround(head.position, Vector3.up, Mathf.Sign(x) * snapAngle);
+                snapped = true;
+            }
+            else if (Mathf.Abs(x) < 0.3f)
+            {
+                snapped = false;
+            }
+        }
+        else if (Mathf.Abs(x) > deadZone)
+        {
+            transform.RotateAround(head.position, Vector3.up, x * smoothTurnSpeed * Time.deltaTime);
+        }
+    }
+
+    // ---------- カプセルを頭の位置に合わせる ----------
+    private void FollowHeadWithCapsule()
+    {
+        Vector3 local = transform.InverseTransformPoint(head.position);
+        float h = Mathf.Clamp(local.y, minHeight, maxHeight);
+
+        // 半径が高さの半分を超えると、カプセルが下に突き出して床に食い込む → 半径を自動で縮める
+        float r = Mathf.Min(capsuleRadius, h * 0.5f - 0.01f);
+        r = Mathf.Max(0.05f, r);
+
+        cc.radius = r;
+        cc.height = h;
+        cc.center = new Vector3(local.x, h * 0.5f + cc.skinWidth, local.z);
+    }
+
+    // ---------- 移動・ジャンプ(左スティック / Aボタン) ----------
+    private void HandleMove()
+    {
+        Vector2 stick = ApplyDeadZone(OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick));
+        if (stick == Vector2.zero) stick = PcMoveInput();
+        if (stick.sqrMagnitude > 1f) stick.Normalize();
+
+        Vector3 fwd = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
+        Vector3 right = Vector3.ProjectOnPlane(head.right, Vector3.up).normalized;
+
+        UpdateBoost(stick.sqrMagnitude > 0f);
+
+        float speed = moveSpeed;
+        if (OVRInput.Get(OVRInput.Button.PrimaryThumbstick)) speed *= sprintMultiplier;
+        if (IsBoosting) speed *= boostMultiplier;
+
+        Vector3 horizontal = (fwd * stick.y + right * stick.x) * speed;
+
+        // 重力・ジャンプ
+        bool grounded = cc.isGrounded;
+        if (grounded && verticalVelocity < 0f) verticalVelocity = -2f;
+
+        if (grounded && (OVRInput.GetDown(OVRInput.Button.One) || PcJumpPressed()))
+        {
+            verticalVelocity = Mathf.Sqrt(jumpHeight * -2f * gravity);
+            if (animator != null) animator.SetTrigger("Jump");
+        }
+        verticalVelocity += gravity * Time.deltaTime;
+
+        Vector3 velocity = horizontal + Vector3.up * verticalVelocity;
+        Vector3 before = transform.position;
+        cc.Move(velocity * Time.deltaTime);
+
+        if (debugLog)
+        {
+            Vector3 moved = transform.position - before;
+            if (stick == Vector2.zero && new Vector2(moved.x, moved.z).sqrMagnitude > 0.00001f)
+                Debug.Log($"[押し出し] 入力0なのに水平に動いた: {moved} → Collider干渉", this);
+            if (stick != Vector2.zero)
+                Debug.Log($"[入力] stick={stick}", this);
+        }
+
+        if (animator != null)
+        {
+            animator.SetFloat("Speed", Mathf.Clamp01(stick.magnitude));
+            animator.SetBool("IsGround", cc.isGrounded);
+        }
+    }
+
+    // ---------- ブースト(右トリガー)+ ゲージ消費・回復 ----------
+    private void UpdateBoost(bool moving)
+    {
+        bool wantsBoost = OVRInput.Get(OVRInput.Axis1D.SecondaryIndexTrigger) > triggerThreshold;
+        if (PcBoostHeld()) wantsBoost = true;
+
+        IsBoosting = wantsBoost && !exhausted && boostCurrent > 0f && (moving || !drainOnlyWhileMoving);
+
+        if (IsBoosting)
+        {
+            boostCurrent -= boostDrainPerSecond * Time.deltaTime;
+            regenTimer = regenDelay;
+            if (boostCurrent <= 0f)
+            {
+                boostCurrent = 0f;
+                exhausted = true;
+                IsBoosting = false;
+            }
+        }
+        else if (regenTimer > 0f)
+        {
+            regenTimer -= Time.deltaTime;
+        }
+        else
+        {
+            boostCurrent = Mathf.Min(boostMax, boostCurrent + boostRegenPerSecond * Time.deltaTime);
+            if (exhausted && BoostRatio >= reEnableRatio) exhausted = false;
+        }
+
+        UpdateGauge();
+    }
+
+    private void UpdateGauge()
+    {
+        if (boostGaugeUI != null) boostGaugeUI.SetNormalized(BoostRatio);
+        if (gaugeDisplay != null) gaugeDisplay.SetRatio(BoostRatio);
+    }
+
+    // ---------- PC確認用のキーボード入力 ----------
+    private static Vector2 PcMoveInput()
+    {
+#if ENABLE_INPUT_SYSTEM
+        var k = Keyboard.current;
+        if (k == null) return Vector2.zero;
+        float x = (k.dKey.isPressed || k.rightArrowKey.isPressed ? 1f : 0f) - (k.aKey.isPressed || k.leftArrowKey.isPressed ? 1f : 0f);
+        float y = (k.wKey.isPressed || k.upArrowKey.isPressed ? 1f : 0f) - (k.sKey.isPressed || k.downArrowKey.isPressed ? 1f : 0f);
+        return new Vector2(x, y);
+#elif ENABLE_LEGACY_INPUT_MANAGER
+        float x = (Input.GetKey(KeyCode.D) || Input.GetKey(KeyCode.RightArrow) ? 1f : 0f) - (Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.LeftArrow) ? 1f : 0f);
+        float y = (Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.UpArrow) ? 1f : 0f) - (Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.DownArrow) ? 1f : 0f);
+        return new Vector2(x, y);
+#else
+        return Vector2.zero;
+#endif
+    }
+
+    private static float PcTurnInput()
+    {
+#if ENABLE_INPUT_SYSTEM
+        var k = Keyboard.current;
+        if (k == null) return 0f;
+        return (k.eKey.isPressed ? 1f : 0f) - (k.qKey.isPressed ? 1f : 0f);
+#elif ENABLE_LEGACY_INPUT_MANAGER
+        return (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+#else
+        return 0f;
+#endif
+    }
+
+    private static bool PcJumpPressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.spaceKey.wasPressedThisFrame;
+#elif ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetKeyDown(KeyCode.Space);
+#else
+        return false;
+#endif
+    }
+
+    private static bool PcBoostHeld()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.leftCtrlKey.isPressed;
+#elif ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetKey(KeyCode.LeftControl);
+#else
+        return false;
+#endif
+    }
+}
