@@ -6,7 +6,8 @@ using UnityEngine.InputSystem;
 /// <summary>
 /// Meta Quest用のプレイヤー操作(CharacterController式)。
 /// 左スティック: 移動(頭の向き基準) / 右スティック: 旋回 / Aボタン: ジャンプ / 右トリガー: ブースト
-/// PC確認用: WASD/矢印=移動, Q/E=旋回, Space=ジャンプ, 左Ctrl=ブースト
+/// 両スティックを上: ウィリー(HoverWheelie) → ウィリー中に右トリガーで前上方へ飛び出す
+/// PC確認用: WASD/矢印=移動, Q/E=旋回, Space=ジャンプ, 左Ctrl=ブースト, R=ウィリー
 ///
 /// 修正点(勝手に動く対策):
 ///  - カプセルの半径を高さに合わせて自動で小さくする(床に食い込んで押し出されるのを防ぐ)
@@ -48,6 +49,9 @@ public class VRPlayerController : MonoBehaviour
     [SerializeField] private float jumpHeight = 1.0f;
     [SerializeField] private float gravity = -9.81f;
 
+    [Header("ウィリー発射")]
+    [SerializeField] private float launchDrag = 3f; // 発射時の水平速度が空中で減る速さ
+
     [Header("カプセルを頭に追従させる")]
     [SerializeField] private float minHeight = 0.8f;
     [SerializeField] private float maxHeight = 2.2f;
@@ -63,6 +67,10 @@ public class VRPlayerController : MonoBehaviour
     private Vector3 lastEndPos;
     private bool posInitialized;
 
+    // ウィリー
+    private HoverWheelie wheelie;
+    private Vector3 launchHorizontal;
+
     // ブースト状態
     private float boostCurrent;
     private float regenTimer;
@@ -73,6 +81,7 @@ public class VRPlayerController : MonoBehaviour
     private void Awake()
     {
         cc = GetComponent<CharacterController>();
+        wheelie = GetComponent<HoverWheelie>();
         if (animator == null) animator = GetComponentInChildren<Animator>();
         if (animator != null) animator.applyRootMotion = false; // ルートモーションで勝手に動くのを防ぐ
         if (cameraRig == null) cameraRig = GetComponentInChildren<OVRCameraRig>(true);
@@ -197,14 +206,27 @@ public class VRPlayerController : MonoBehaviour
         bool grounded = cc.isGrounded;
         if (grounded && verticalVelocity < 0f) verticalVelocity = -2f;
 
-        if (grounded && (OVRInput.GetDown(OVRInput.Button.One) || PcJumpPressed()))
+        // ウィリー(両スティック上で機首上げ)
+        if (wheelie != null) wheelie.Tick(grounded);
+
+        bool boostDown = OVRInput.GetDown(OVRInput.Button.SecondaryIndexTrigger) || PcBoostDown();
+
+        if (wheelie != null && boostDown && wheelie.TryLaunch(grounded, fwd, out Vector3 lv))
+        {
+            // ウィリー中のブースト → 前上方へ飛び出す
+            verticalVelocity = lv.y;
+            launchHorizontal = new Vector3(lv.x, 0f, lv.z);
+            if (animator != null) animator.SetTrigger("Jump");
+        }
+        else if (grounded && (OVRInput.GetDown(OVRInput.Button.One) || PcJumpPressed()))
         {
             verticalVelocity = Mathf.Sqrt(jumpHeight * -2f * gravity);
             if (animator != null) animator.SetTrigger("Jump");
         }
         verticalVelocity += gravity * Time.deltaTime;
 
-        Vector3 velocity = horizontal + Vector3.up * verticalVelocity;
+        launchHorizontal = Vector3.MoveTowards(launchHorizontal, Vector3.zero, launchDrag * Time.deltaTime);
+        Vector3 velocity = horizontal + launchHorizontal + Vector3.up * verticalVelocity;
         Vector3 before = transform.position;
         cc.Move(velocity * Time.deltaTime);
 
@@ -310,6 +332,17 @@ public class VRPlayerController : MonoBehaviour
         return Keyboard.current != null && Keyboard.current.leftCtrlKey.isPressed;
 #elif ENABLE_LEGACY_INPUT_MANAGER
         return Input.GetKey(KeyCode.LeftControl);
+#else
+        return false;
+#endif
+    }
+
+    private static bool PcBoostDown()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.leftCtrlKey.wasPressedThisFrame;
+#elif ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetKeyDown(KeyCode.LeftControl);
 #else
         return false;
 #endif

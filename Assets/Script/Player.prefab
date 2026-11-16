@@ -434,8 +434,37 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 589aa898f99db304fb714522e0859f35, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  cameraRig: {fileID: 0}
+  pcCamera: {fileID: 0}
+  animator: {fileID: 0}
   moveSpeed: 5
+  acceleration: 30
+  deceleration: 15
+  deadZone: 0.15
+  snapTurn: 1
+  snapAngle: 30
+  smoothTurnSpeed: 90
   jumpForce: 8
+  groundMask:
+    serializedVersion: 2
+    m_Bits: 4294967295
+  groundCheckDistance: 0.3
+  groundCheckOffset: 0.1
+  groundGravityScale: 1
+  airGravityScale: 0.25
+  maxFallSpeed: 3
+  boostMultiplier: 2
+  boostAcceleration: 80
+  triggerThreshold: 0.5
+  boostMax: 100
+  boostDrainPerSecond: 25
+  boostRegenPerSecond: 15
+  regenDelay: 1
+  reEnableRatio: 0.2
+  drainOnlyWhileMoving: 0
+  boostGaugeUI: {fileID: 0}
+  gaugeDisplay: {fileID: 0}
+  hitPower: 10
 --- !u!54 &4245735049188275870
 Rigidbody:
   m_ObjectHideFlags: 0
