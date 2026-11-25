@@ -1,4 +1,5 @@
 using UnityEngine;
+using UnityEngine.Serialization;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
 #endif
@@ -23,8 +24,18 @@ public class VRPlayerController : MonoBehaviour
     [SerializeField] private OVRCameraRig cameraRig;
     [SerializeField] private Animator animator; // 任意(未設定なら子から自動取得)
 
-    [Header("移動")]
-    [SerializeField] private float moveSpeed = 2.5f;
+    [Header("移動(だんだん加速)")]
+    [Tooltip("スティックを倒した瞬間の速さ (m/秒)")]
+    [FormerlySerializedAs("moveSpeed")]
+    [SerializeField] private float baseSpeed = 2.5f;
+    [Tooltip("倒し続けたときに到達する最大速度 (m/秒)。ダッシュ・ブーストはこの上にさらに掛かる")]
+    [SerializeField] private float maxSpeed = 6f;
+    [Tooltip("加速の速さ (m/秒 毎秒)。大きいほど早く最大速度に届く")]
+    [SerializeField] private float acceleration = 2f;
+    [Tooltip("スティックを離した時の減速の速さ (m/秒 毎秒)。小さいと滑る(VR酔いしやすい)")]
+    [SerializeField] private float deceleration = 8f;
+    [Tooltip("ほぼ逆方向に切り返したら、速度をデフォの速さまで落とす")]
+    [SerializeField] private bool resetOnReverse = true;
     [SerializeField] private float sprintMultiplier = 1.6f; // 左スティック押し込みでダッシュ
     [SerializeField] private float deadZone = 0.15f;
 
@@ -66,6 +77,12 @@ public class VRPlayerController : MonoBehaviour
     private bool snapped;
     private Vector3 lastEndPos;
     private bool posInitialized;
+
+    // 加速
+    private float rampSpeed;          // 今の移動の速さ(ダッシュ・ブースト倍率を掛ける前)
+    private Vector3 lastMoveDir;      // 最後に進んでいた向き(離した後の惰性に使う)
+    /// <summary>今の水平移動の速さ (m/秒、ダッシュ・ブースト込み)</summary>
+    public float CurrentSpeed { get; private set; }
 
     // ウィリー
     private HoverWheelie wheelie;
@@ -196,11 +213,34 @@ public class VRPlayerController : MonoBehaviour
 
         UpdateBoost(stick.sqrMagnitude > 0f);
 
-        float speed = moveSpeed;
-        if (OVRInput.Get(OVRInput.Button.PrimaryThumbstick)) speed *= sprintMultiplier;
-        if (IsBoosting) speed *= boostMultiplier;
+        float multiplier = 1f;
+        if (OVRInput.Get(OVRInput.Button.PrimaryThumbstick)) multiplier *= sprintMultiplier;
+        if (IsBoosting) multiplier *= boostMultiplier;
 
-        Vector3 horizontal = (fwd * stick.y + right * stick.x) * speed;
+        // だんだん加速: 倒した瞬間は baseSpeed、倒し続けると maxSpeed まで上がる
+        Vector3 input = fwd * stick.y + right * stick.x;
+        float mag = Mathf.Clamp01(input.magnitude);
+        float top = Mathf.Max(baseSpeed, maxSpeed);
+        if (mag > 0.01f)
+        {
+            Vector3 dir = input / input.magnitude;
+            if (resetOnReverse && lastMoveDir != Vector3.zero && Vector3.Dot(dir, lastMoveDir) < -0.3f)
+                rampSpeed = Mathf.Min(rampSpeed, baseSpeed * mag);
+
+            rampSpeed = Mathf.Max(rampSpeed, baseSpeed * mag);   // 動き出しはデフォの速さから
+            float target = top * mag;                             // 半分だけ倒したら最大も半分
+            float rate = rampSpeed > target ? deceleration : acceleration;
+            rampSpeed = Mathf.MoveTowards(rampSpeed, target, rate * Time.deltaTime);
+            lastMoveDir = dir;
+        }
+        else
+        {
+            // 離したら減速しながら同じ向きに少し進む
+            rampSpeed = Mathf.MoveTowards(rampSpeed, 0f, deceleration * Time.deltaTime);
+            if (rampSpeed <= 0f) lastMoveDir = Vector3.zero;
+        }
+
+        Vector3 horizontal = lastMoveDir * rampSpeed * multiplier;
 
         // 重力・ジャンプ
         bool grounded = cc.isGrounded;
@@ -229,6 +269,15 @@ public class VRPlayerController : MonoBehaviour
         Vector3 velocity = horizontal + launchHorizontal + Vector3.up * verticalVelocity;
         Vector3 before = transform.position;
         cc.Move(velocity * Time.deltaTime);
+
+        // 壁などにぶつかって進めなかった分は速度を落とす(壁に向かって加速し続けないように)
+        if (Time.deltaTime > 0f && lastMoveDir != Vector3.zero)
+        {
+            Vector3 moved = (transform.position - before) / Time.deltaTime - launchHorizontal;
+            float along = Vector3.Dot(new Vector3(moved.x, 0f, moved.z), lastMoveDir) / multiplier;
+            if (along < rampSpeed - 0.1f) rampSpeed = Mathf.Max(0f, along);
+        }
+        CurrentSpeed = rampSpeed * multiplier;
 
         if (debugLog)
         {

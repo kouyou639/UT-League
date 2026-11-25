@@ -9,14 +9,15 @@ public enum MatchState : byte
     Playing,   // 試合中
     Goal,      // ゴール直後の間
     Finished,  // 試合終了
-    OvertimeStart // 時間切れで同点。OVERTIME! を見せている間(動けない)。このあと Countdown → 延長戦
+    OvertimeStart, // 時間切れで同点。OVERTIME! を見せている間(動けない)。このあと Countdown → 延長戦
+    Practice      // 試合前の練習時間(自由に動ける。ゴールしても点は入らずボールが中央に戻る)
 }
 
 /// <summary>
 /// 試合の進行(スコア・残り時間・状態)。ホストが管理し、NetworkVariable で全員に同期する。
 /// シーンに1つ置く: NetworkObject + MatchManager。
 ///
-/// 流れ: 2人そろう → カウントダウン → 試合 → (ゴール → カウントダウン → 試合)… → 時間切れで終了
+/// 流れ: 2人そろう → 練習時間(Practice Seconds が 0 なら飛ばす)→ カウントダウン → 試合 → (ゴール → カウントダウン → 試合)… → 時間切れで終了
 /// 時間切れで同点なら延長戦(1回だけ)。延長でも同点なら引き分けで終了。
 /// 延長中は、Overtime Golden Goal がオンなら先に1点取ったほうの勝ちで即終了。
 /// 終了後は、勝敗を数秒見せてから、ホストが全員を「ありがとう」画面のシーンへ移動させる。
@@ -31,6 +32,12 @@ public class MatchManager : NetworkBehaviour
     [SerializeField] private float goalPauseSeconds = 3f;
     [Tooltip("2人そろってから最初のカウントダウンまでの待ち(相手のシーン読み込み待ち)")]
     [SerializeField] private float startDelaySeconds = 1.5f;
+
+    [Header("練習時間(試合の前)")]
+    [Tooltip("試合の前の練習時間(秒)。0 なら練習なしで、今までどおりすぐ試合")]
+    [SerializeField] private int practiceSeconds = 60;
+    [Tooltip("オン: 練習中にホストが X(PC は R)を押すと、練習を終わらせて試合へ進む")]
+    [SerializeField] private bool allowSkipPractice = true;
 
     [Header("延長戦(時間切れで同点の時)")]
     [Tooltip("延長戦の秒数。0 なら延長なし(同点ならそのまま引き分けで終了)")]
@@ -109,6 +116,9 @@ public class MatchManager : NetworkBehaviour
         // カウントダウン中・ゴール直後・OVERTIME! の表示中は動けない(全員共通)
         MatchState s = State.Value;
         SetControlLocked(s == MatchState.Countdown || s == MatchState.Goal || s == MatchState.OvertimeStart);
+
+        // 動いてよい時は、止めたままになっているプレイヤーがいないか毎フレーム確認する(保険)
+        if (!controlLocked) LocalRig.EnsureControl();
     }
 
     private void SetControlLocked(bool locked)
@@ -138,7 +148,22 @@ public class MatchManager : NetworkBehaviour
         {
             case MatchState.Waiting:
                 waitTimer += Time.deltaTime;
-                if (waitTimer >= startDelaySeconds) StartMatch();
+                if (waitTimer >= startDelaySeconds)
+                {
+                    if (practiceSeconds > 0) StartPractice();
+                    else StartMatch();
+                }
+                break;
+
+            case MatchState.Practice:
+                timeLeft -= Time.deltaTime;
+                SetIfChanged(SecondsLeft, Mathf.Max(0, Mathf.CeilToInt(timeLeft)));
+                // 時間切れ、またはホストがスキップ → 点を 0 に戻して、スタート位置から 3・2・1 → 試合
+                if (timeLeft <= 0f || (allowSkipPractice && NetInput.RematchPressed()))
+                {
+                    Debug.Log("[Match] 練習終了 → 試合へ");
+                    StartMatch();
+                }
                 break;
 
             case MatchState.Countdown:
@@ -200,6 +225,23 @@ public class MatchManager : NetworkBehaviour
         }
     }
 
+    /// <summary>試合の前の練習時間。動ける・ボールも触れる。点は数えない。</summary>
+    private void StartPractice()
+    {
+        Debug.Log("[Match] 練習開始 " + practiceSeconds + "秒");
+        BlueScore.Value = 0;
+        RedScore.Value = 0;
+        Overtime.Value = false;
+        timeLeft = practiceSeconds;
+        SecondsLeft.Value = practiceSeconds;
+        if (NetBall.Instance != null)
+        {
+            NetBall.Instance.ResetBall();
+            NetBall.Instance.SetFrozen(false);
+        }
+        State.Value = MatchState.Practice;
+    }
+
     private void StartMatch()
     {
         BlueScore.Value = 0;
@@ -248,6 +290,15 @@ public class MatchManager : NetworkBehaviour
     public void ServerGoal(int scoringTeam)
     {
         if (!IsSpawned || !IsServer) return;
+
+        // 練習中のゴール: 点は入れず、ボールを中央に戻すだけ
+        if (State.Value == MatchState.Practice)
+        {
+            Debug.Log("[Match] 練習中のゴール(点は数えない)team=" + scoringTeam);
+            if (NetBall.Instance != null) NetBall.Instance.ResetBall();
+            return;
+        }
+
         if (State.Value != MatchState.Playing) return;
 
         if (scoringTeam == 0) BlueScore.Value = BlueScore.Value + 1;

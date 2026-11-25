@@ -7,7 +7,17 @@ using UnityEngine;
 ///
 /// 自分の分身(IsOwner): シーンの自分のプレイヤー(LocalRig)の位置・向きを毎フレームコピーする。
 ///                      それを NetworkTransform(Authority Mode = Owner)が相手に送る。
-/// 相手の分身          : NetworkTransform が動かすので、このスクリプトは速度を測るだけ。
+/// 相手の分身          : NetworkTransform が動かす。
+///
+/// --- 速度の扱い(2026-11-17 修正)---
+/// 以前は、ホストが「相手の分身の位置の変化」から速度を測っていた。
+/// しかし相手の分身を動かしているのは NetworkTransform で、通信のガタつきを消すために
+/// 位置を補間(なめらか化)している。補間後の位置から速度を測ると実際より小さい値になり、
+/// さらに下の Lerp でもう一段なまされるので、二重に鈍っていた。
+/// その結果、参加側(RED)がボールを弾く力だけが弱くなっていた。
+///
+/// 修正: 持ち主が自分で測った正確な速度を NetworkVariable でホストへ送り、
+///       ホストは相手の分身についてはその値を読む。補間を経由しないので正確。
 ///
 /// プレハブ構成: NetworkObject + NetworkTransform(Owner) + NetAvatar、子に見た目(ボード+キャラ)。
 /// Collider は付けない(付けると自分のプレイヤーが引っかかる)。
@@ -33,11 +43,27 @@ public class NetAvatar : NetworkBehaviour
     [SerializeField] private Vector3 hitCenter = new Vector3(0f, 0.6f, 0f);
     [SerializeField] private float hitRadius = 0.9f;
 
+    [Header("速度の同期")]
+    [Tooltip("速度のなまし具合。大きいほど反応が速い(ホスト・参加側で共通)")]
+    [SerializeField] private float velocitySmoothing = 15f;
+    [Tooltip("この差(m/s)より大きく変わった時だけホストへ送る。通信量を減らすため")]
+    [SerializeField] private float velocitySendThreshold = 0.1f;
+
     [Header("アニメーション(任意)")]
     [SerializeField] private Animator animator;
     [Tooltip("この速度で Speed=1 になる")]
     [SerializeField] private float animRefSpeed = 2.5f;
 
+    /// <summary>
+    /// 持ち主が測った速度。持ち主だけが書き込み、全員が読める。
+    /// ホストはこれを読んでボールを弾く強さを決める。
+    /// </summary>
+    private readonly NetworkVariable<Vector3> netVelocity = new NetworkVariable<Vector3>(
+        Vector3.zero,
+        NetworkVariableReadPermission.Everyone,
+        NetworkVariableWritePermission.Owner);
+
+    private Vector3 localVelocity;
     private Vector3 lastPos;
     private bool hasLastPos;
     private bool hasSpeedParam;
@@ -48,7 +74,16 @@ public class NetAvatar : NetworkBehaviour
         get { return OwnerClientId == Unity.Netcode.NetworkManager.ServerClientId ? 0 : 1; }
     }
 
-    public Vector3 Velocity { get; private set; }
+    /// <summary>
+    /// 自分の分身なら自分で測った値、相手の分身なら持ち主から届いた値を返す。
+    /// 相手の分身の位置から測り直さないのは、NetworkTransform の補間で
+    /// 実際より小さい値になってしまうため。
+    /// </summary>
+    public Vector3 Velocity
+    {
+        get { return IsOwner ? localVelocity : netVelocity.Value; }
+    }
+
     public float HitRadius { get { return hitRadius; } }
     public Vector3 HitCenterWorld { get { return transform.TransformPoint(hitCenter); } }
 
@@ -81,7 +116,7 @@ public class NetAvatar : NetworkBehaviour
         }
 
         hasLastPos = false;
-        Velocity = Vector3.zero;
+        localVelocity = Vector3.zero;
     }
 
     public override void OnNetworkDespawn()
@@ -99,7 +134,10 @@ public class NetAvatar : NetworkBehaviour
     {
         if (!IsSpawned) return;
 
-        if (IsOwner) FollowLocalRig();
+        if (IsOwner)
+        {
+            FollowLocalRig();
+        }
         else if (visualRoot != null)
         {
             // マッチング画面(MatchManager が無いシーン)では相手の分身を見せない
@@ -107,22 +145,39 @@ public class NetAvatar : NetworkBehaviour
             if (visualRoot.activeSelf != show) visualRoot.SetActive(show);
         }
 
-        // 速度を位置の変化から測る(ボールを弾く強さに使う)
+        // 速度は持ち主だけが測って送る。相手の分身は届いた値をそのまま使う
+        if (IsOwner) MeasureAndSendVelocity();
+
+        if (hasSpeedParam && animator != null && animator.gameObject.activeInHierarchy)
+        {
+            Vector3 v = Velocity;
+            Vector3 flat = new Vector3(v.x, 0f, v.z);
+            animator.SetFloat("Speed", Mathf.Clamp01(flat.magnitude / Mathf.Max(0.01f, animRefSpeed)));
+        }
+    }
+
+    /// <summary>
+    /// 自分のプレイヤーの実際の位置から速度を測り、変化が大きければホストへ送る。
+    /// ここは補間されていない生の位置なので正確。
+    /// </summary>
+    private void MeasureAndSendVelocity()
+    {
         float dt = Time.deltaTime;
         if (hasLastPos && dt > 0.0001f)
         {
             Vector3 raw = (transform.position - lastPos) / dt;
             // 瞬間移動(リスポーン)を速度として拾わない
             if (raw.sqrMagnitude > 60f * 60f) raw = Vector3.zero;
-            Velocity = Vector3.Lerp(Velocity, raw, 1f - Mathf.Exp(-15f * dt));
+            float k = 1f - Mathf.Exp(-Mathf.Max(1f, velocitySmoothing) * dt);
+            localVelocity = Vector3.Lerp(localVelocity, raw, k);
         }
         lastPos = transform.position;
         hasLastPos = true;
 
-        if (hasSpeedParam && animator != null && animator.gameObject.activeInHierarchy)
+        float th = Mathf.Max(0.01f, velocitySendThreshold);
+        if ((localVelocity - netVelocity.Value).sqrMagnitude > th * th)
         {
-            Vector3 flat = new Vector3(Velocity.x, 0f, Velocity.z);
-            animator.SetFloat("Speed", Mathf.Clamp01(flat.magnitude / Mathf.Max(0.01f, animRefSpeed)));
+            netVelocity.Value = localVelocity;
         }
     }
 

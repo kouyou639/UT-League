@@ -8,6 +8,7 @@ public class StartSceneLoader : MonoBehaviour
 {
     [SerializeField] private string nextSceneName = "GameScene"; // 遷移先のシーン名
     [SerializeField] private float inputDelay = 0.5f;            // 起動直後の誤爆防止(秒)
+    [SerializeField] private AudioSource bgmSource;              // 止めたいBGM(空なら再生中の音を全部止める)
 
     private bool isLoading = false;
 
@@ -19,7 +20,23 @@ public class StartSceneLoader : MonoBehaviour
         if (IsAnyButtonPressed())
         {
             isLoading = true;
+            StopBgm();
             SceneManager.LoadScene(nextSceneName);
+        }
+    }
+
+    private void StopBgm()
+    {
+        if (bgmSource != null)
+        {
+            bgmSource.Stop();
+            return;
+        }
+
+        // 未割り当ての場合: DontDestroyOnLoad のものも含め、再生中の AudioSource を全部止める
+        foreach (var source in FindObjectsByType<AudioSource>(FindObjectsSortMode.None))
+        {
+            if (source.isPlaying) source.Stop();
         }
     }
 

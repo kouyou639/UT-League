@@ -1,3 +1,4 @@
+.utmp/
 [Ll]ibrary/
 [Tt]emp/
 [Oo]bj/
@@ -5,13 +6,7 @@
 [Bb]uilds/
 [Ll]ogs/
 [Uu]ser[Ss]ettings/
-.vscode/
 .vs/
 .idea/
-*.csproj
-*.sln
-*.suo
-*.user
-*.pidb
-*.userprefs
-.DS_Store
+*.apk
+*.aab

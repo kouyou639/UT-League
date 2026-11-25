@@ -27,6 +27,11 @@ public class NetHud : MonoBehaviour
     [Tooltip("残り時間を出すテキスト(2:45 の形)。延長中と残り10秒からは赤くなる")]
     [SerializeField] private TMP_Text timeText;
 
+    [Header("練習時間の表示")]
+    [Tooltip("練習中に出す操作のヒント(英数字のみ。改行は Shift+Enter)。空なら出さない")]
+    [TextArea(2, 4)]
+    [SerializeField] private string practiceHint = "STICK: MOVE   A: JUMP\nHIT THE BALL INTO THE GOAL!";
+
     private string shown;
     private int shownMine = -1;
     private int shownEnemy = -1;
@@ -124,6 +129,15 @@ public class NetHud : MonoBehaviour
 
             case MatchState.Playing:
                 return header;
+
+            case MatchState.Practice:
+            {
+                // 練習中は点数を出さない(数えていないので)。残り時間は出す
+                string practiceTop = ownTime ? "" : Clock(m) + "\n";
+                string hint = string.IsNullOrEmpty(practiceHint) ? "" : "\n" + practiceHint;
+                string skip = m.LocalTeam == 0 ? "\n<size=70%>HOST: PRESS X TO START</size>" : "";
+                return practiceTop + "<size=150%>PRACTICE</size>\n<size=80%>GOALS DON'T COUNT</size>" + hint + skip;
+            }
 
             case MatchState.Goal:
                 return header + "\n<size=200%>GOAL!</size>\n" + (m.LastScorer.Value == 0 ? "BLUE" : "RED");
