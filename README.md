@@ -6,7 +6,9 @@
 東京大学のVR開発サークル UT-virtual で制作し、2026年の駒場祭に出展した。
 ## 使用技術・ツール
 -**Engine**:unity
+
 -**Langueage**:C#
+
 -**VersionControll**:Git hub desktop
 - **3D / Modeling** : Blender
  ## 技術的こだわり・工夫
