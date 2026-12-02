@@ -41,3 +41,9 @@ Meta Quest 2台を使った1対1の対戦ゲームです。
 - Meta Quest 2台(モバイルWi-Fiルーターで同一ネットワークに接続)
 - Unity 6000.0.58f / Netcode for GameObjects 2.x
 
+## プレイ方法
+下記リンクよりブラウザ上で体験可能です。
+[https://dyecon.github.io/blastrescue/](https://dyecon.github.io/blastrescue/)
+
+
+
