@@ -62,6 +62,8 @@ Meta Quest 2台を使った1対1の対戦ゲームです。
 遊んでくれた方に向けての画面
 
 <img width="530" height="281" alt="スクリーンショット 2026-12-03 152653" src="https://github.com/user-attachments/assets/2916c62a-413f-4c22-a4b9-2f1400bb7f1b" />
+
+
 ## 駒場祭で実際に遊んでくれた方々の写真
 <img width="2880" height="2160" alt="image" src="https://github.com/user-attachments/assets/4212a171-8261-40ae-b9bd-f3443ba47eb4" />
 <img width="2880" height="2160" alt="image" src="https://github.com/user-attachments/assets/864796dc-ea66-4a19-bc71-048fdb3474f4" />
